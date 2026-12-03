@@ -119,7 +119,9 @@ class ShardedLayerLoRA:
         self.scale = float(scale)
 
         def mv(t: torch.Tensor) -> torch.Tensor:
-            return t.to(device=device, dtype=torch.float32).contiguous()
+            # Copy out of file-backed safetensors mmap into anonymous RAM before H2D
+            # (prevents GB10 64K-page unified-memory cudaMemcpyHtoD stall on mmap slices).
+            return t.to(dtype=torch.float32).clone().contiguous().to(device=device)
 
         self.wq_a = None if raw.wq_a is None else (mv(raw.wq_a[0]), mv(raw.wq_a[1]))
         self.wkv = None if raw.wkv is None else (mv(raw.wkv[0]), mv(raw.wkv[1]))
