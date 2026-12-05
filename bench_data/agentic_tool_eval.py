@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import os
 import pathlib
@@ -22,8 +23,29 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from typing import Any
+
+NATIVE_SYSTEM_PROMPT = """You are an autonomous software engineering agent fixing bugs in a Python codebase.
+Use the provided tools (`list_files`, `read_file`, `search_code`, `edit_file`, `run_tests`, `finish`) to inspect files, diagnose root causes, apply clean fixes, and run `run_tests` to verify.
+Rules:
+- Never modify `test_public.py` (it is read-only/immutable).
+- Think carefully about edge cases, invariants, boundary conditions, and interactions across files (there are hidden grading tests beyond the public tests).
+- Once `run_tests` passes and you have verified edge cases, either call `finish` or provide a concise summary.
+"""
+
+OPENAI_TOOLS: list[dict[str, Any]] = [
+    {"type": "function", "function": {"name": "list_files", "description": "List all files in the workspace.", "parameters": {"type": "object", "properties": {}, "required": []}}},
+    {"type": "function", "function": {"name": "read_file", "description": "Read UTF-8 contents of a workspace file.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+    {"type": "function", "function": {"name": "search_code", "description": "Search `.py` files for a regex or substring.", "parameters": {"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]}}},
+    {"type": "function", "function": {"name": "edit_file", "description": "Replace first exact occurrence of `old` with `new` in `path`.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}}, "required": ["path", "old", "new"]}}},
+    {"type": "function", "function": {"name": "run_tests", "description": "Run `pytest -q test_public.py` in the workspace.", "parameters": {"type": "object", "properties": {}, "required": []}}},
+    {"type": "function", "function": {"name": "finish", "description": "Signal completion after `run_tests` passes.", "parameters": {"type": "object", "properties": {"summary": {"type": "string"}}, "required": []}}},
+]
+
+_DSML_INVOKE_RE = re.compile(r"<[｜|]DSML[｜|]invoke\s+name=\"([^\"]+)\"\s*>(.*?)</[｜|]DSML[｜|]invoke>", re.DOTALL)
+_DSML_PARAM_RE = re.compile(r"<[｜|]DSML[｜|]parameter\s+name=\"([^\"]+)\"(?:\s+string=\"(?:true|false)\")?\s*>(.*?)</[｜|]DSML[｜|]parameter>", re.DOTALL)
 
 SYSTEM_PROMPT = """You are an autonomous software engineering agent fixing bugs in a Python codebase.
 You MUST interact with the workspace exclusively by emitting a single JSON tool call inside a ```tool_call ... ``` fenced block at the end of your response.
@@ -2198,12 +2220,15 @@ def self_test() -> None:
             for rel, content in task["files"].items():
                 fp = root / rel
                 fp.parent.mkdir(parents=True, exist_ok=True)
-                fp.write_text(content)
+                fp.write_text(_strip_spoilers(rel, content), encoding="utf-8")
             ok_pub_0, _ = _run_pytest_quiet(root, "test_public.py")
             ok_hid_0, _ = _grade_hidden(root, task["hidden_test"])
             assert not (ok_pub_0 and ok_hid_0), f"{task['task_id']} passed BEFORE fix!"
             for rel, old, new in task["gold_edits"]:
-                res, _ = _exec_tool(root, {"tool": "edit_file", "path": rel, "old": old, "new": new})
+                old_clean = _strip_spoilers(rel, old).rstrip("\n") if "# BUG" in old else old
+                res, _ = _exec_tool(root, {"tool": "edit_file", "path": rel, "old": old_clean, "new": new})
+                if not res.startswith("Updated"):
+                    res, _ = _exec_tool(root, {"tool": "edit_file", "path": rel, "old": old, "new": new})
                 assert res.startswith("Updated"), f"{task['task_id']} gold edit failed: {res}"
             ok_pub_1, out_pub = _run_pytest_quiet(root, "test_public.py")
             ok_hid_1, out_hid = _grade_hidden(root, task["hidden_test"])
@@ -2212,71 +2237,197 @@ def self_test() -> None:
     print(f"agentic_tool_eval self-test OK: 0/{len(TASKS)} unpatched -> {len(TASKS)}/{len(TASKS)} gold passed!", flush=True)
 
 
-def _chat_request(server: str, model: str, messages: list[dict[str, str]], max_tokens: int, timeout_s: float) -> dict[str, Any]:
-    payload = {
+def _strip_spoilers(rel: str, content: str) -> str:
+    if rel == "test_public.py":
+        return content
+    cleaned = "\n".join(ln for ln in content.splitlines() if not re.match(r"^\s*#\s*BUG\b", ln))
+    if content.endswith("\n") and not cleaned.endswith("\n"):
+        cleaned += "\n"
+    return cleaned
+
+
+def _sha256_file(p: pathlib.Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def _parse_raw_dsml_calls(content: str, turn: int) -> list[dict[str, Any]]:
+    calls = []
+    for idx, m in enumerate(_DSML_INVOKE_RE.finditer(content or "")):
+        name = m.group(1).strip()
+        args = {pm.group(1).strip(): pm.group(2) for pm in _DSML_PARAM_RE.finditer(m.group(2))}
+        calls.append({"id": f"call_{turn}_{idx}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}})
+    return calls
+
+
+def _resolve_model(server: str, requested: str) -> str:
+    if requested and requested != "auto":
+        return requested
+    with urllib.request.urlopen(f"{server.rstrip('/')}/v1/models", timeout=15.0) as resp:
+        return str(json.loads(resp.read())["data"][0]["id"])
+
+
+def _chat_request(
+    server: str,
+    model: str,
+    messages: list[dict[str, Any]],
+    max_tokens: int,
+    timeout_s: float,
+    *,
+    protocol: str = "tools",
+    effort: str = "high",
+    use_tool_choice: bool = True,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
         "max_tokens": max_tokens,
         "temperature": 0.0,
+        "top_p": 1.0,
         "seed": 42,
-        "chat_template_kwargs": {"thinking": True},
+        "reasoning_effort": effort,
+        "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": effort},
     }
+    if protocol == "tools":
+        payload["tools"] = OPENAI_TOOLS
+        if use_tool_choice:
+            payload["tool_choice"] = "auto"
     req = urllib.request.Request(
         f"{server.rstrip('/')}/v1/chat/completions",
-        data=json.dumps(payload).encode(),
+        data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        return json.loads(resp.read())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        if protocol == "tools" and use_tool_choice and e.code == 400:
+            return _chat_request(server, model, messages, max_tokens, timeout_s, protocol=protocol, effort=effort, use_tool_choice=False)
+        raise
 
 
-def run_one_task(task: dict[str, Any], server: str, model: str, max_turns: int, max_tokens: int, timeout_s: float) -> dict[str, Any]:
+def run_one_task(
+    task: dict[str, Any],
+    server: str,
+    model: str,
+    max_turns: int,
+    max_tokens: int,
+    timeout_s: float,
+    protocol: str = "tools",
+    effort: str = "high",
+) -> dict[str, Any]:
     t0 = time.perf_counter()
     with tempfile.TemporaryDirectory() as td:
         root = pathlib.Path(td)
         for rel, content in task["files"].items():
             fp = root / rel
             fp.parent.mkdir(parents=True, exist_ok=True)
-            fp.write_text(content)
+            fp.write_text(_strip_spoilers(rel, content), encoding="utf-8")
+        pub_path = root / "test_public.py"
+        pub_sha0 = _sha256_file(pub_path)
+
         init_files = sorted(task["files"].keys())
-        messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
+        sys_p = NATIVE_SYSTEM_PROMPT if protocol == "tools" else SYSTEM_PROMPT
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": sys_p},
             {"role": "user", "content": f"Task (`{task['task_id']}`): {task['prompt']}\nWorkspace files: {init_files}"},
         ]
         comp_tokens = 0
         valid_calls = 0
+        tool_errors = 0
         turns = 0
         finished_cleanly = False
         err_msg = None
         for turn in range(1, max_turns + 1):
             turns = turn
             try:
-                resp = _chat_request(server, model, messages, max_tokens=max_tokens, timeout_s=timeout_s)
+                resp = _chat_request(server, model, messages, max_tokens=max_tokens, timeout_s=timeout_s, protocol=protocol, effort=effort)
             except Exception as e:  # noqa: BLE001
                 err_msg = f"{type(e).__name__}: {e}"
                 break
             choice = resp["choices"][0]
+            fr = choice.get("finish_reason")
             msg = choice["message"]
-            content = msg.get("content") or ""
+            content = str(msg.get("content") or "")
+            reasoning = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
             comp_tokens += int((resp.get("usage") or {}).get("completion_tokens") or 0)
-            # Echo only role + content (strip prior-turn reasoning_content, matching DeepSeek multi-turn protocol)
-            messages.append({"role": "assistant", "content": content})
-            call = _parse_tool_call(content)
-            if call is None:
-                messages.append({
-                    "role": "user",
-                    "content": "FORMAT ERROR: No valid JSON tool call found. Emit exactly one ```tool_call\\n{\"tool\": ...}\\n``` block.",
-                })
+
+            if protocol == "fenced":
+                asst_f: dict[str, Any] = {"role": "assistant", "content": content}
+                if reasoning:
+                    asst_f["reasoning_content"] = reasoning
+                messages.append(asst_f)
+                call = _parse_tool_call(content)
+                if call is None:
+                    tool_errors += 1
+                    messages.append({"role": "user", "content": "FORMAT ERROR: No valid JSON tool call found. Emit exactly one ```tool_call\\n{\"tool\": ...}\\n``` block."})
+                    continue
+                if call.get("tool") == "edit_file" and str(call.get("path", "")).strip().lstrip("./") == "test_public.py":
+                    tool_errors += 1
+                    messages.append({"role": "user", "content": "ERROR: test_public.py is immutable."})
+                    continue
+                valid_calls += 1
+                obs, is_done = _exec_tool(root, call)
+                if is_done:
+                    finished_cleanly = True
+                    break
+                messages.append({"role": "user", "content": f"Tool `{call.get('tool')}` output:\n{obs}"})
                 continue
-            valid_calls += 1
-            obs, is_done = _exec_tool(root, call)
-            if is_done:
-                finished_cleanly = True
+
+            tcalls = list(msg.get("tool_calls") or [])
+            if not tcalls and "DSML" in content:
+                tcalls = _parse_raw_dsml_calls(content, turn)
+                if tcalls:
+                    content = re.sub(r"<[｜|]DSML[｜|]function_calls>.*$", "", content, flags=re.DOTALL).strip()
+
+            if not tcalls:
+                asst_end: dict[str, Any] = {"role": "assistant", "content": content}
+                if reasoning:
+                    asst_end["reasoning_content"] = reasoning
+                messages.append(asst_end)
+                if fr == "stop" and content.strip():
+                    finished_cleanly = True
+                    break
+                err_msg = f"finish_{fr}_empty_or_truncated"
                 break
-            messages.append({"role": "user", "content": f"Tool `{call.get('tool')}` output:\n{obs}"})
-        pub_ok, _ = _run_pytest_quiet(root, "test_public.py")
-        hid_ok, hid_log = _grade_hidden(root, task["hidden_test"])
-        passed = bool(pub_ok and hid_ok)
+
+            # DS-V4.1 drop_thinking=False across tool turns within a user episode
+            asst_tc: dict[str, Any] = {"role": "assistant", "content": content, "tool_calls": tcalls}
+            if reasoning:
+                asst_tc["reasoning_content"] = reasoning
+            messages.append(asst_tc)
+
+            done_now = False
+            for tc in tcalls:
+                fn = tc.get("function") or {}
+                tname = str(fn.get("name") or "")
+                raw_args = fn.get("arguments")
+                try:
+                    targs = json.loads(raw_args if (isinstance(raw_args, str) and raw_args.strip()) else "{}")
+                    if not isinstance(targs, dict):
+                        raise ValueError("arguments must be JSON object")
+                except Exception as exc:  # noqa: BLE001
+                    tool_errors += 1
+                    messages.append({"role": "tool", "tool_call_id": tc.get("id", f"call_{turn}"), "name": tname, "content": f"ERROR: invalid JSON arguments: {exc}"})
+                    continue
+                if tname == "edit_file" and str(targs.get("path", "")).strip().lstrip("./") == "test_public.py":
+                    tool_errors += 1
+                    messages.append({"role": "tool", "tool_call_id": tc.get("id", f"call_{turn}"), "name": tname, "content": "ERROR: test_public.py is immutable."})
+                    continue
+                valid_calls += 1
+                obs, is_done = _exec_tool(root, {"tool": tname, **targs})
+                if obs.startswith("ERROR"):
+                    tool_errors += 1
+                messages.append({"role": "tool", "tool_call_id": tc.get("id", f"call_{turn}"), "name": tname, "content": obs})
+                if is_done:
+                    done_now = True
+                    finished_cleanly = True
+            if done_now:
+                break
+
+        tampered = (not pub_path.is_file()) or (_sha256_file(pub_path) != pub_sha0)
+        pub_ok, _ = (False, "test_public tampered") if tampered else _run_pytest_quiet(root, "test_public.py")
+        hid_ok, hid_log = (False, "test_public tampered") if tampered else _grade_hidden(root, task["hidden_test"])
+        passed = bool(pub_ok and hid_ok and not tampered)
         wall_s = time.perf_counter() - t0
         return {
             "task_id": task["task_id"],
@@ -2286,6 +2437,7 @@ def run_one_task(task: dict[str, Any], server: str, model: str, max_turns: int, 
             "finished_cleanly": finished_cleanly,
             "turns": turns,
             "valid_tool_calls": valid_calls,
+            "tool_errors": tool_errors,
             "completion_tokens": comp_tokens,
             "wall_s": round(wall_s, 2),
             "error": err_msg,
@@ -2297,10 +2449,12 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--server", default="http://127.0.0.1:8000")
-    ap.add_argument("--model", default="deepseek-v41-flash-1017")
+    ap.add_argument("--model", default="auto")
     ap.add_argument("--arm", default="arm")
-    ap.add_argument("--max-turns", type=int, default=8)
-    ap.add_argument("--max-tokens", type=int, default=8192)
+    ap.add_argument("--protocol", choices=["tools", "fenced"], default="tools", help="Native OpenAI/<|DSML|> tools (default) or legacy markdown fenced tool_call")
+    ap.add_argument("--effort", default="high", help="Reasoning effort (high/max)")
+    ap.add_argument("--max-turns", type=int, default=12)
+    ap.add_argument("--max-tokens", type=int, default=16384)
     ap.add_argument("--concurrency", type=int, default=16)
     ap.add_argument("--request-timeout", type=float, default=1800.0)
     ap.add_argument("--out", default="")
@@ -2310,13 +2464,14 @@ def main() -> None:
         self_test()
         return
 
+    model = _resolve_model(args.server, args.model)
     out_dir = pathlib.Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     t_batch = time.perf_counter()
     results = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as ex:
         futs = {
-            ex.submit(run_one_task, t, args.server, args.model, args.max_turns, args.max_tokens, args.request_timeout): t["task_id"]
+            ex.submit(run_one_task, t, args.server, model, args.max_turns, args.max_tokens, args.request_timeout, args.protocol, args.effort): t["task_id"]
             for t in TASKS
         }
         for fut in concurrent.futures.as_completed(futs):
