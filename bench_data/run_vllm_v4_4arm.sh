@@ -296,6 +296,8 @@ start_server_with_mode() {
       --tensor-parallel-size "$NGPU" \
       --tokenizer-mode deepseek_v41 \
       --reasoning-parser deepseek_v41 \
+      --enable-auto-tool-choice \
+      --tool-call-parser deepseek_v41 \
       --kv-cache-dtype fp8_ds_mla \
       --engram-config '{"cpu_offload":true}' \
       --max-model-len 36864 \
@@ -469,7 +471,7 @@ run_full_arm() {
 
   log "Running [$arm_tag] Multi-Step Agentic Tool-Calling & Repo Debug (agentic19, c=19)..."
   python $W/bundle/agentic_tool_eval.py --server http://127.0.0.1:8000 \
-    --arm "$arm_tag" --max-turns 8 --max-tokens 8192 --concurrency 19 \
+    --arm "$arm_tag" --max-turns 12 --max-tokens 16384 --concurrency 19 \
     --out "$R/${arm_tag}_agentic19" || log "WARN: $arm_tag agentic19 rc=$?"
 }
 
