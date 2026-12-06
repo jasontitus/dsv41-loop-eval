@@ -66,6 +66,16 @@ elif [ "$TP" = "auto" ]; then
   fi
 fi
 
+# The dsv41_loop plugin shards its LoRA groups only at TP 1, 2, 4 or 8. Any other size fails at bind time, after the model has loaded.
+case "$TP" in
+  1|2|4|8) ;;
+  *)
+    echo "ERROR: Tensor-parallel size TP=$TP is not supported: the dsv41_loop plugin only works at TP=1, 2, 4 or 8." >&2
+    echo "       Re-run with TP set to a supported size no larger than your GPU count, e.g. TP=4 or TP=8." >&2
+    exit 1
+    ;;
+esac
+
 if command -v nvidia-smi >/dev/null 2>&1; then
   VRAM_MIB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -d ' ' || echo 96000)
   if [ "${TP:-4}" -le 4 ] && [ "${VRAM_MIB:-96000}" -gt 0 ] && [ "${VRAM_MIB:-96000}" -lt 88000 ] && [ "${FORCE_TP:-0}" != "1" ]; then
@@ -149,19 +159,38 @@ unset PYTORCH_CUDA_ALLOC_CONF
 export VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY="DSV41_LOOP_,CUDA_,NCCL_,GLOO_,TP_,TORCH_,FLASHINFER_"
 export VLLM_RAY_EXTRA_ENV_VARS_TO_COPY="DSV41_LOOP_DIR,DSV41_LOOP_DEPTH,DSV41_LOOP_ZERO,DSV41_LOOP_CD_OMEGA,DSV41_LOOP_CD_REF,DSV41_LOOP_ANCHOR_ONLY,DSV41_LOOP_CONTROL_T1,DSV41_LOOP_DISABLE_LORA,CUDA_HOME,CUDA_PATH,LIBRARY_PATH,LD_LIBRARY_PATH,PATH"
 
+# Precedence: DSV41_LOOP_* already exported in the shell > LOOP_* given to this launcher > installer default.
 export DSV41_LOOP_DIR="\${DSV41_LOOP_DIR:-\${LOOP_CKPT:-$REPO_DIR}}"
 export DSV41_LOOP_DEPTH="\${DSV41_LOOP_DEPTH:-\${LOOP_DEPTH:-3}}"
 export DSV41_LOOP_CD_OMEGA="\${DSV41_LOOP_CD_OMEGA:-\${LOOP_CD_OMEGA:-0.3}}"
 export DSV41_LOOP_CD_REF="\${DSV41_LOOP_CD_REF:-\${LOOP_CD_REF:-prev}}"
+# Ablation flags are read by the plugin straight from the environment; say so when one is inherited from the shell.
+for abl in DSV41_LOOP_CONTROL_T1 DSV41_LOOP_ANCHOR_ONLY; do
+  if [ -n "\${!abl:-}" ] && [ "\${!abl}" != "0" ]; then
+    echo "[dsv41-vllm-serve] WARNING: \$abl=\${!abl} is set in this shell and will be passed to the server." >&2
+    echo "[dsv41-vllm-serve] WARNING: that is an ablation arm, not the normal looped model; 'unset \$abl' unless intended." >&2
+  fi
+done
 
 MODEL="\${HF_MODEL_DIR:-$MODEL_TARGET}"
 PORT="\${PORT:-8000}"
 TP_SIZE="\${TP:-$TP}"
+# Only the looped arms bind adapter weights; a stock serve (depth 1, no control arm) is not restricted.
+if [ "\$DSV41_LOOP_DEPTH" != "1" ] || { [ -n "\${DSV41_LOOP_CONTROL_T1:-}" ] && [ "\$DSV41_LOOP_CONTROL_T1" != "0" ]; }; then
+  case "\$TP_SIZE" in
+    1|2|4|8) ;;
+    *)
+      echo "[dsv41-vllm-serve] ERROR: TP=\$TP_SIZE is not supported: the dsv41_loop plugin only works at tensor-parallel size 1, 2, 4 or 8." >&2
+      exit 2
+      ;;
+  esac
+fi
+# JSON defaults live in single-quoted variables: a literal {...} inside \${VAR:-...} ends the expansion at its first }
 DEFAULT_ENGRAM='$DEFAULT_ENGRAM'
+DEFAULT_COMP_CFG='{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}'
 ENGRAM="\${ENGRAM_CONFIG:-\$DEFAULT_ENGRAM}"
 UTIL="\${GPU_UTIL:-$DEFAULT_UTIL}"
 CTX="\${MAX_MODEL_LEN:-69632}"
-DEFAULT_COMP_CFG='{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}'
 COMP_CFG="\${COMPILATION_CONFIG:-\$DEFAULT_COMP_CFG}"
 
 EXTRA_ARGS=()
@@ -174,6 +203,7 @@ fi
 
 echo "[dsv41-vllm-serve] Serving Looped DeepSeek-V4.1-Flash-1017 (CUDA Graphs ON) on http://0.0.0.0:\$PORT/v1"
 echo "  model=\$MODEL | adapter=\$(basename "\$DSV41_LOOP_DIR") | depth=\$DSV41_LOOP_DEPTH | omega=\$DSV41_LOOP_CD_OMEGA | TP=\$TP_SIZE | engram=\$ENGRAM"
+echo "  effective loop env: DSV41_LOOP_DIR=\$DSV41_LOOP_DIR DSV41_LOOP_DEPTH=\$DSV41_LOOP_DEPTH DSV41_LOOP_CD_OMEGA=\$DSV41_LOOP_CD_OMEGA DSV41_LOOP_CD_REF=\$DSV41_LOOP_CD_REF"
 exec "$VLLM_BIN" serve "\$MODEL" \\
   --served-model-name "deepseek-v41-flash-1017" \\
   --host "\${HOST:-0.0.0.0}" --port "\$PORT" \\

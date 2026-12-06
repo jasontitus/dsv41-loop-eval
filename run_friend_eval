@@ -25,7 +25,11 @@ cleanup() {
     [ -n "$p" ] && kill -0 "$p" 2>/dev/null && kill -KILL "$p" 2>/dev/null || true
   done
 }
-trap cleanup EXIT INT TERM HUP
+trap cleanup EXIT
+# A signal must end the run: a handler that only cleans up returns to the grid loop, which starts the next server.
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 RANGE="2-3"
 if [ $# -gt 0 ] && [[ "$1" != --* ]]; then
@@ -658,6 +662,19 @@ else
     fi
   elif command -v ray >/dev/null 2>&1 && ray status >/dev/null 2>&1; then
     EXTRA_DIST=(--distributed-executor-backend ray)
+  fi
+
+  # The dsv41_loop plugin only shards at TP 1, 2, 4 or 8; any other size fails at bind time, after the model has loaded.
+  # Depth-1 (stock) cells bind nothing, so a stock-only run is not restricted here.
+  if [ "$D_END" -gt 1 ]; then
+    case "$VLLM_TP" in
+      1|2|4|8) ;;
+      *)
+        echo "FATAL: tensor-parallel size $VLLM_TP is not supported: the dsv41_loop plugin only works at TP 1, 2, 4 or 8." >&2
+        echo "       Pass a supported size no larger than your GPU count, e.g. --tp 4." >&2
+        exit 2
+        ;;
+    esac
   fi
 
   # Detect unified-memory DGX Spark (128 GB = ~119 GiB MemTotal shared between CPU & GPU!):
