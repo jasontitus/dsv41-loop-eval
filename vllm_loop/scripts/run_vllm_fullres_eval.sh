@@ -172,6 +172,8 @@ start_server() {
       "${EXTRA_VLLM_ARGS[@]}" \
       --tokenizer-mode deepseek_v41 \
       --reasoning-parser deepseek_v41 \
+      --enable-auto-tool-choice \
+      --tool-call-parser deepseek_v41 \
       --kv-cache-dtype fp8_ds_mla \
       --engram-config "$ENGRAM_CFG" \
       --max-model-len 36864 \

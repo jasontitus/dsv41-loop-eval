@@ -3,7 +3,7 @@
 Drop-in recurrent depth (`~33M` params, `~126 MiB` FP32 / `~66 MB` BF16, `0.006%` of `552B`, looping 12 middle layers `L24–35` with `L36–37` coda and frozen `L38–39` readout — weights on Hugging Face at **[`sliderforthewin/Looped-DeepSeek-V4.1-Flash`](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash)**) for **`deepseek-ai/DeepSeek-V4.1-Flash-1017`** across three open-source engines:
 - **NVIDIA CUDA (`4× >=94 GB` GPUs like `RTX PRO 6000 96GB` / `H100 NVL` / `H200`, `8× 80 GB H100`, or Merged `DGX Sparks`)** — powered by **[`vLLM`](https://github.com/vllm-project/vllm)** (`>= 0.34.1rc1` nightly, `MXFP4` MoE + `FP8` MLA KV cache + **`FULL_DECODE_ONLY` CUDA Graphs** + **fused BF16 Tensor-Core `addmm` LoRA hooks** (`52 -> 13` kernels/layer): `57.6+ tok/s` cold 1-seq / `685–1,136 tok/s` batch) via our zero-fork `dsv41_loop` plugin.
 - **Apple Silicon Macs (`64 GB+` recommended, or an adventurous `48 GB` Mac — `macOS 26.2+`)** — powered by **[`sushi`](https://github.com/beamivalice/sushi)** (`STQ-1.75bpw` & `STQ-2.7bpw` packs by `beamster`, streaming routed experts + Engram tables from NVMe SSD; see [`beamivalice/sushi#280`](https://github.com/beamivalice/sushi/pull/280)).
-- **2× NVIDIA DGX Sparks (`2× 128 GB` unified memory, ConnectX-7 RoCE TP=2)** — community **[`TensorFold`](https://github.com/ashhart/TensorFold)** native Zig/CUDA recipe ([`Mikehutu/Looped-DeepSeek-v4.1-Flash-2x-DGX-Sparks`](https://github.com/Mikehutu/Looped-DeepSeek-v4.1-Flash-2x-DGX-Sparks)) running `EXL3 2.9-bpw` with adaptive `effort_think` (`</think>` gearshift), fused cuBLAS BF16 Tensor-Core LoRA (`42 -> 14` GEMMs/layer), EXL3-calibrated `LoopCD` (`ω=0.15`), and the full `1M` context window (`90.6%` `lcb53` @ `64k`, `52.6%` `Agentic19`, `48–52 tok/s` looped / `87 tok/s` post-`</think>`).
+- **2× NVIDIA DGX Sparks (`2× 128 GB` unified memory, ConnectX-7 RoCE TP=2)** — external community **[`TensorFold`](https://github.com/ashhart/TensorFold)** native Zig/CUDA port maintained by `@Mikehutu` ([`Mikehutu/Looped-DeepSeek-v4.1-Flash-2x-DGX-Sparks`](https://github.com/Mikehutu/Looped-DeepSeek-v4.1-Flash-2x-DGX-Sparks); unverified in this repo) running `EXL3 2.9-bpw` (`v41_t3` / `v41_t2` / `r5a` presets; `48–52 tok/s` looped).
 
 ---
 
@@ -48,17 +48,17 @@ curl -fsSL https://raw.githubusercontent.com/jasontitus/dsv41-loop-eval/main/ins
 
 ---
 
-## 0C. Two-Node NVIDIA DGX Spark (`TensorFold` EXL3 `2.9-bpw`, Community Recipe)
+## 0C. Two-Node NVIDIA DGX Spark (`TensorFold` EXL3 `2.9-bpw`, External Community Port)
 
-For a **2× DGX Spark** cluster (`2× 128 GB` unified memory over ConnectX-7 RoCE) where full-precision `MXFP4` weights don't fit without 4× GPUs, see the turnkey native Zig/CUDA TensorFold recipe at **[`Mikehutu/Looped-DeepSeek-v4.1-Flash-2x-DGX-Sparks`](https://github.com/Mikehutu/Looped-DeepSeek-v4.1-Flash-2x-DGX-Sparks)**:
+Maintained outside this repo by [`@Mikehutu`](https://github.com/Mikehutu) (not verified here — inspect scripts before running on multi-node hosts). For a **2× DGX Spark** cluster (`2× 128 GB` unified memory over ConnectX-7 RoCE) where `MXFP4` weights require 4× GPUs, see **[`Mikehutu/Looped-DeepSeek-v4.1-Flash-2x-DGX-Sparks`](https://github.com/Mikehutu/Looped-DeepSeek-v4.1-Flash-2x-DGX-Sparks)**:
 
 ```bash
 git clone https://github.com/Mikehutu/Looped-DeepSeek-v4.1-Flash-2x-DGX-Sparks.git
 cd Looped-DeepSeek-v4.1-Flash-2x-DGX-Sparks
-WORKER=user@<rank1-ip> ./start.sh
+LOOP_PRESET=v41_t2 WORKER=user@<rank1-ip> ./start.sh
 ```
 
-Supports `R5-A@300` (`T=2`, default), `v41-000060` (`T=3` / `T=2`), and `stock` (`T=1`) presets, adaptive `effort_think` (`</think>` gearshift), lossless DSpark speculative decoding, and includes full `lcb53` @ `64k` (`48/53`, `90.6%`) and `Agentic19` (`10/19`, `52.6%`) JSON receipts.
+> **Preset & metric notes:** On low-bit (`2.9-bpw`) packs, prefer **`LOOP_PRESET=v41_t2`** or **`v41_t3`** (`v41-000060`) over `r5a` (`R5-A@300`) to avoid the low-bit non-closing-reasoning stall documented in [`#3`](https://github.com/jasontitus/dsv41-loop-eval/issues/3). Reported numbers in that repo (`48/53` `lcb53` @ `64k`) combine `R5-A@300` with an inference-time `effort_think` (`</think>` -> `T=1`) gearshift and `ω=0.15`, and its `Agentic19` (`10/19`) receipts were collected prior to `#6`'s native `<｜DSML｜>` / `enable_thinking` harness fix.
 
 ---
 

@@ -44,8 +44,9 @@ OPENAI_TOOLS: list[dict[str, Any]] = [
     {"type": "function", "function": {"name": "finish", "description": "Signal completion after `run_tests` passes.", "parameters": {"type": "object", "properties": {"summary": {"type": "string"}}, "required": []}}},
 ]
 
-_DSML_INVOKE_RE = re.compile(r"<[｜|]DSML[｜|]invoke\s+name=\"([^\"]+)\"\s*>(.*?)</[｜|]DSML[｜|]invoke>", re.DOTALL)
-_DSML_PARAM_RE = re.compile(r"<[｜|]DSML[｜|]parameter\s+name=\"([^\"]+)\"(?:\s+string=\"(?:true|false)\")?\s*>(.*?)</[｜|]DSML[｜|]parameter>", re.DOTALL)
+_DSML_INVOKE_RE = re.compile(r"<[｜|]DSML[｜|]\s*invoke\s+name=\"([^\"]+)\"\s*>(.*?)</[｜|]DSML[｜|]\s*invoke>", re.DOTALL)
+_DSML_PARAM_RE = re.compile(r"<[｜|]DSML[｜|]\s*parameter\s+name=\"([^\"]+)\"(?:\s+string=\"(?:true|false)\")?\s*>(.*?)</[｜|]DSML[｜|]\s*parameter>", re.DOTALL)
+_DSML_CALLS_STRIP_RE = re.compile(r"<[｜|]DSML[｜|]\s*(?:function_)?calls>.*$", re.DOTALL)
 
 SYSTEM_PROMPT = """You are an autonomous software engineering agent fixing bugs in a Python codebase.
 You MUST interact with the workspace exclusively by emitting a single JSON tool call inside a ```tool_call ... ``` fenced block at the end of your response.
@@ -2196,6 +2197,8 @@ def _exec_tool(root: pathlib.Path, call: dict[str, Any]) -> tuple[str, bool]:
             return ("\n".join(hits[:80]) or "(no matches)"), False
         if t == "edit_file":
             p = _safe_rel(root, str(call["path"]))
+            if p == (root / "test_public.py").resolve():
+                return "ERROR: test_public.py is immutable.", False
             src = p.read_text()
             old, new = str(call["old"]), str(call["new"])
             if old not in src:
@@ -2240,7 +2243,13 @@ def self_test() -> None:
 def _strip_spoilers(rel: str, content: str) -> str:
     if rel == "test_public.py":
         return content
-    cleaned = "\n".join(ln for ln in content.splitlines() if not re.match(r"^\s*#\s*BUG\b", ln))
+    import re as _re
+    out_lines = []
+    for ln in content.splitlines():
+        if _re.match(r"^\s*#\s*BUG\b", ln):
+            continue
+        out_lines.append(_re.sub(r"\s+#\s*BUG\b.*$", "", ln))
+    cleaned = "\n".join(out_lines)
     if content.endswith("\n") and not cleaned.endswith("\n"):
         cleaned += "\n"
     return cleaned
@@ -2276,17 +2285,30 @@ def _chat_request(
     protocol: str = "tools",
     effort: str = "high",
     use_tool_choice: bool = True,
+    strip_reasoning_in_messages: bool = False,
 ) -> dict[str, Any]:
+    enable_thinking = effort != "none"
+    eff_val: str | int = 62 if effort == "medium" else ("high" if effort == "none" else effort)
+    send_msgs = (
+        [{k: v for k, v in m.items() if k != "reasoning_content"} for m in messages]
+        if strip_reasoning_in_messages
+        else messages
+    )
     payload: dict[str, Any] = {
         "model": model,
-        "messages": messages,
+        "messages": send_msgs,
         "max_tokens": max_tokens,
         "temperature": 0.0,
         "top_p": 1.0,
         "seed": 42,
-        "reasoning_effort": effort,
-        "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": effort},
+        "chat_template_kwargs": (
+            {"enable_thinking": True, "reasoning_effort": eff_val}
+            if enable_thinking
+            else {"enable_thinking": False}
+        ),
     }
+    if enable_thinking and isinstance(eff_val, str):
+        payload["reasoning_effort"] = eff_val
     if protocol == "tools":
         payload["tools"] = OPENAI_TOOLS
         if use_tool_choice:
@@ -2300,8 +2322,19 @@ def _chat_request(
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             return json.loads(resp.read())
     except urllib.error.HTTPError as e:
-        if protocol == "tools" and use_tool_choice and e.code == 400:
-            return _chat_request(server, model, messages, max_tokens, timeout_s, protocol=protocol, effort=effort, use_tool_choice=False)
+        if e.code in (400, 422):
+            if protocol == "tools" and use_tool_choice:
+                return _chat_request(
+                    server, model, messages, max_tokens, timeout_s,
+                    protocol=protocol, effort=effort, use_tool_choice=False,
+                    strip_reasoning_in_messages=strip_reasoning_in_messages,
+                )
+            if not strip_reasoning_in_messages and any("reasoning_content" in m for m in messages):
+                return _chat_request(
+                    server, model, messages, max_tokens, timeout_s,
+                    protocol=protocol, effort=effort, use_tool_choice=use_tool_choice,
+                    strip_reasoning_in_messages=True,
+                )
         raise
 
 
@@ -2322,8 +2355,9 @@ def run_one_task(
             fp = root / rel
             fp.parent.mkdir(parents=True, exist_ok=True)
             fp.write_text(_strip_spoilers(rel, content), encoding="utf-8")
-        pub_path = root / "test_public.py"
+        pub_path = (root / "test_public.py").resolve()
         pub_sha0 = _sha256_file(pub_path)
+        pub_path.chmod(0o444)
 
         init_files = sorted(task["files"].keys())
         sys_p = NATIVE_SYSTEM_PROMPT if protocol == "tools" else SYSTEM_PROMPT
@@ -2361,12 +2395,11 @@ def run_one_task(
                     tool_errors += 1
                     messages.append({"role": "user", "content": "FORMAT ERROR: No valid JSON tool call found. Emit exactly one ```tool_call\\n{\"tool\": ...}\\n``` block."})
                     continue
-                if call.get("tool") == "edit_file" and str(call.get("path", "")).strip().lstrip("./") == "test_public.py":
-                    tool_errors += 1
-                    messages.append({"role": "user", "content": "ERROR: test_public.py is immutable."})
-                    continue
-                valid_calls += 1
                 obs, is_done = _exec_tool(root, call)
+                if obs.startswith("ERROR"):
+                    tool_errors += 1
+                else:
+                    valid_calls += 1
                 if is_done:
                     finished_cleanly = True
                     break
@@ -2377,47 +2410,61 @@ def run_one_task(
             if not tcalls and "DSML" in content:
                 tcalls = _parse_raw_dsml_calls(content, turn)
                 if tcalls:
-                    content = re.sub(r"<[｜|]DSML[｜|]function_calls>.*$", "", content, flags=re.DOTALL).strip()
+                    content = _DSML_CALLS_STRIP_RE.sub("", content).strip()
 
             if not tcalls:
                 asst_end: dict[str, Any] = {"role": "assistant", "content": content}
                 if reasoning:
                     asst_end["reasoning_content"] = reasoning
                 messages.append(asst_end)
+                if "DSML" in content:
+                    tool_errors += 1
+                    messages.append({"role": "user", "content": "FORMAT ERROR: Malformed or truncated DSML tool call. Please emit a valid tool call."})
+                    continue
                 if fr == "stop" and content.strip():
                     finished_cleanly = True
                     break
                 err_msg = f"finish_{fr}_empty_or_truncated"
                 break
 
-            # DS-V4.1 drop_thinking=False across tool turns within a user episode
-            asst_tc: dict[str, Any] = {"role": "assistant", "content": content, "tool_calls": tcalls}
+            parsed_calls: list[tuple[str, str, dict[str, Any] | None, str | None]] = []
+            echo_tcalls: list[dict[str, Any]] = []
+            for idx, tc in enumerate(tcalls):
+                tc_id = str(tc.get("id") or f"call_{turn}_{idx}")
+                fn = tc.get("function") or {}
+                tname = str(fn.get("name") or "")
+                raw_args = fn.get("arguments")
+                try:
+                    targs = (
+                        raw_args
+                        if isinstance(raw_args, dict)
+                        else json.loads(raw_args if (isinstance(raw_args, str) and raw_args.strip()) else "{}")
+                    )
+                    if not isinstance(targs, dict):
+                        raise ValueError("arguments must be JSON object")
+                    parsed_calls.append((tc_id, tname, targs, None))
+                    echo_tcalls.append({"id": tc_id, "type": "function", "function": {"name": tname, "arguments": json.dumps(targs)}})
+                except Exception as exc:  # noqa: BLE001
+                    parsed_calls.append((tc_id, tname, None, str(exc)))
+                    echo_tcalls.append({"id": tc_id, "type": "function", "function": {"name": tname, "arguments": "{}"}})
+
+            asst_tc: dict[str, Any] = {"role": "assistant", "content": content, "tool_calls": echo_tcalls}
             if reasoning:
                 asst_tc["reasoning_content"] = reasoning
             messages.append(asst_tc)
 
             done_now = False
-            for tc in tcalls:
-                fn = tc.get("function") or {}
-                tname = str(fn.get("name") or "")
-                raw_args = fn.get("arguments")
-                try:
-                    targs = json.loads(raw_args if (isinstance(raw_args, str) and raw_args.strip()) else "{}")
-                    if not isinstance(targs, dict):
-                        raise ValueError("arguments must be JSON object")
-                except Exception as exc:  # noqa: BLE001
+            for tc_id, tname, targs, parse_err in parsed_calls:
+                if parse_err is not None or targs is None:
                     tool_errors += 1
-                    messages.append({"role": "tool", "tool_call_id": tc.get("id", f"call_{turn}"), "name": tname, "content": f"ERROR: invalid JSON arguments: {exc}"})
+                    messages.append({"role": "tool", "tool_call_id": tc_id, "name": tname, "content": f"ERROR: invalid JSON arguments: {parse_err}"})
                     continue
-                if tname == "edit_file" and str(targs.get("path", "")).strip().lstrip("./") == "test_public.py":
-                    tool_errors += 1
-                    messages.append({"role": "tool", "tool_call_id": tc.get("id", f"call_{turn}"), "name": tname, "content": "ERROR: test_public.py is immutable."})
-                    continue
-                valid_calls += 1
                 obs, is_done = _exec_tool(root, {"tool": tname, **targs})
                 if obs.startswith("ERROR"):
                     tool_errors += 1
-                messages.append({"role": "tool", "tool_call_id": tc.get("id", f"call_{turn}"), "name": tname, "content": obs})
+                else:
+                    valid_calls += 1
+                messages.append({"role": "tool", "tool_call_id": tc_id, "name": tname, "content": obs})
                 if is_done:
                     done_now = True
                     finished_cleanly = True
@@ -2425,6 +2472,8 @@ def run_one_task(
                 break
 
         tampered = (not pub_path.is_file()) or (_sha256_file(pub_path) != pub_sha0)
+        if pub_path.exists():
+            pub_path.chmod(0o644)
         pub_ok, _ = (False, "test_public tampered") if tampered else _run_pytest_quiet(root, "test_public.py")
         hid_ok, hid_log = (False, "test_public tampered") if tampered else _grade_hidden(root, task["hidden_test"])
         passed = bool(pub_ok and hid_ok and not tampered)
@@ -2452,7 +2501,7 @@ def main() -> None:
     ap.add_argument("--model", default="auto")
     ap.add_argument("--arm", default="arm")
     ap.add_argument("--protocol", choices=["tools", "fenced"], default="tools", help="Native OpenAI/<|DSML|> tools (default) or legacy markdown fenced tool_call")
-    ap.add_argument("--effort", default="high", help="Reasoning effort (high/max)")
+    ap.add_argument("--effort", choices=["none", "low", "medium", "high", "max"], default="high", help="Reasoning effort")
     ap.add_argument("--max-turns", type=int, default=12)
     ap.add_argument("--max-tokens", type=int, default=16384)
     ap.add_argument("--concurrency", type=int, default=16)
