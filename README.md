@@ -1,9 +1,11 @@
-# DeepSeek-V4.1 Looped Reasoning (`v4.1` Open-Channel & `R5-A`) — 1-Command Installer & 6-Arm Eval Kit
+# DeepSeek-V4.1 Looped Reasoning (`v41-000060` Open-Channel `v4.1`) — 1-Command Installer & 6-Arm Eval Kit
 
 Drop-in recurrent depth (`~33M` params, `~126 MiB` FP32 / `~66 MB` BF16, `0.006%` of `552B`, looping 12 middle layers `L24–35` with `L36–37` coda and frozen `L38–39` readout — weights on Hugging Face at **[`sliderforthewin/Looped-DeepSeek-V4.1-Flash`](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash)**) for **`deepseek-ai/DeepSeek-V4.1-Flash-1017`** across three open-source engines:
 - **NVIDIA CUDA (`4× >=94 GB` GPUs like `RTX PRO 6000 96GB` / `H100 NVL` / `H200`, `8× 80 GB H100`, or Merged `DGX Sparks`)** — powered by **[`vLLM`](https://github.com/vllm-project/vllm)** (`>= 0.34.1rc1` nightly, `MXFP4` MoE + `FP8` MLA KV cache + **`FULL_DECODE_ONLY` CUDA Graphs** + **fused BF16 Tensor-Core `addmm` LoRA hooks** (`52 -> 13` kernels/layer): `57.6+ tok/s` cold 1-seq / `685–1,136 tok/s` batch) via our zero-fork `dsv41_loop` plugin.
 - **Apple Silicon Macs (`64 GB+` recommended, or an adventurous `48 GB` Mac — `macOS 26.2+`)** — powered by **[`sushi`](https://github.com/beamivalice/sushi)** (`STQ-1.75bpw` & `STQ-2.7bpw` packs by `beamster`, streaming routed experts + Engram tables from NVMe SSD; see [`beamivalice/sushi#280`](https://github.com/beamivalice/sushi/pull/280)).
 - **2× NVIDIA DGX Sparks (`2× 128 GB` unified memory, ConnectX-7 RoCE TP=2)** — external community **[`TensorFold`](https://github.com/ashhart/TensorFold)** native Zig/CUDA port maintained by `@Mikehutu` ([`Mikehutu/Looped-DeepSeek-v4.1-Flash-2x-DGX-Sparks`](https://github.com/Mikehutu/Looped-DeepSeek-v4.1-Flash-2x-DGX-Sparks); unverified in this repo) running `EXL3 2.9-bpw` (`v41_t3` / `v41_t2` / `r5a` presets; `48–52 tok/s` looped).
+
+> **Recommended checkpoint — always use `v41-000060`** (the default at the root of [`sliderforthewin/Looped-DeepSeek-V4.1-Flash`](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash) and in both installers below — **do not use legacy `r5a-*`**). `v41-000060` freezes readout layers `L38–39` (`coda` LoRA on `L36–37` only), eliminating `R5-A`'s low-bit non-closing-`<think>` stall (`0/37` stalls in [`#3`](https://github.com/jasontitus/dsv41-loop-eval/issues/3)) and preserving DeepSeek's stock `DSpark` drafter at **`1.50×–1.58×` speedup**.
 
 ---
 
@@ -11,14 +13,16 @@ Drop-in recurrent depth (`~33M` params, `~126 MiB` FP32 / `~66 MB` BF16, `0.006%
 
 Raw summaries and per-suite benchmark scripts (`lcb_eval.py`, `agentic_tool_eval.py`, `lcb53.txt`, `hard45.txt`, `hard20_disjoint.txt`) are in [`bench_data/`](bench_data/).
 
-| Arm (`vLLM` + `FULL_DECODE_ONLY` CUDA Graphs) | `lcb53` (`32k`) | `hard45` (`32k`) | **`lcb53` (`64k` Uncapped)** | **`hard45` (`64k` Uncapped)** | **`hard20_disjoint` (`64k`)** | **Mean / Median Tok (`64k`)** | **`Agentic19` Repo Fixes** |
+| Arm (`vLLM` + `FULL_DECODE_ONLY` CUDA Graphs) | `lcb53` (`32k`) | `hard45` (`32k`) | **`lcb53` (`64k` Uncapped)** | **`hard45` (`64k` Uncapped)** | **`hard20_disjoint` (`64k`)** | **Mean / Median Tok (`64k`)** | `Agentic19` *(legacy pre-`#6`†)* |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | **1. Stock Base (`T=1`, no LoRA)** | `79.2%` (`42/53`) | `75.6%` (`34/45`) | `88.7%` (`47/53`) | `86.7%` (`39/45`) | `80.0%` (`16/20`) | `18,121` / `16,413` | `15.8%` (`3/19`) |
 | **2. `1-Pass Same-LoRA` (`T=1`, `DSV41_LOOP_CONTROL_T1=1`)** | `75.5%` (`40/53`) | `71.1%` (`32/45`) | `84.9%` (`45/53`) | `82.2%` (`37/45`) | `80.0%` (`16/20`) | `14,852` / `10,752` | `21.1%` (`4/19`) |
 | **3. `Anchor-Only` (`T=2`, `DSV41_LOOP_ANCHOR_ONLY=1`)** | `77.4%` (`41/53`) | `73.3%` (`33/45`) | `83.0%` (`44/53`) | `80.0%` (`36/45`) | `80.0%` (`16/20`) | `15,416` / `12,030` | `42.1%` (`8/19`) |
-| **4. Published `R5-A@300` (`T=2`)** | `79.2%` (`42/53`) | `75.6%` (`34/45`) | `81.1%` (`43/53`) | `77.8%` (`35/45`) | `80.0%` (`16/20`) | `14,086` / `11,434` | **`52.6%` (`10/19`)** |
-| **5. `v4.1` Looped (`T=2`, `ω=0.0`)** | `81.1%` (`43/53`) | `77.8%` (`35/45`) | `86.8%` (`46/53`) | `84.4%` (`38/45`) | `85.0%` (`17/20`) | `14,350` / `12,195` | `31.6%` (`6/19`) |
-| **6. `v4.1` Looped (`T=3 + LoopCD ω=0.3`)** | **`84.9%` (`45/53`)** | **`82.2%` (`37/45`)** | **`90.6%` (`48/53`)** | **`88.9%` (`40/45`)** | **`90.0%` (`18/20`)** | **`14,014` / `10,282` (`-37.4%`)** | `26.3%` (`5/19`) |
+| **4. Legacy `R5-A@300` (`T=2`)** | `79.2%` (`42/53`) | `75.6%` (`34/45`) | `81.1%` (`43/53`) | `77.8%` (`35/45`) | `80.0%` (`16/20`) | `14,086` / `11,434` | `52.6%` (`10/19`) |
+| **5. `v4.1` (`v41-000060`, `T=2, ω=0.0`)** | `81.1%` (`43/53`) | `77.8%` (`35/45`) | `86.8%` (`46/53`) | `84.4%` (`38/45`) | `85.0%` (`17/20`) | `14,350` / `12,195` | `31.6%` (`6/19`) |
+| **6. `v4.1` (`v41-000060`, `T=3 + LoopCD ω=0.3`)** | **`84.9%` (`45/53`)** | **`82.2%` (`37/45`)** | **`90.6%` (`48/53`)** | **`88.9%` (`40/45`)** | **`90.0%` (`18/20`)** | **`14,014` / `10,282` (`-37.4%`)** | `26.3%` (`5/19`) |
+
+*†Do **not** use the legacy `Agentic19` column above to pick `R5-A@300`: that early harness passed `thinking: True` (disabling thinking) with markdown-fenced JSON tools, depressing Stock `T=1` to `3/19`. Fixing native `<｜DSML｜>` tools + `enable_thinking: True` in [`#6`](https://github.com/jasontitus/dsv41-loop-eval/pull/6) lifts Stock `T=1` alone to `16/19` (`84.2%`). Always use **`v41-000060`**.*
 
 ---
 
